@@ -23,8 +23,10 @@ services:
       DB_NAME: notesapp
       DB_USER: notesapp
       POSTGRES_PASSWORD: notesapp_pg_pw_2024
-      JWT_SECRET: s3cr3t
+      JWT_SECRET: "${JWT_SECRET}"
       SECRET_KEY: dev-session-key
+      NOTES_ENC_KEY: "${NOTES_ENC_KEY}"
+      NOTES_HMAC_KEY: "${NOTES_HMAC_KEY}"
     ports:
       - "8080:5000"
     depends_on:

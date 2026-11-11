@@ -19,6 +19,10 @@ from flask import (
     Flask, request, session, redirect, url_for,
     render_template, Response, jsonify, abort,
 )
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError, InvalidHash
+from encryption import encrypt_comment, decrypt_comment, decrypt_rows
+from export_integrity import sign_export, verify_export
 
 # --- Configuration ------------------------------------------------------------
 # All configuration comes from the environment (set in docker-compose.yml).
@@ -26,10 +30,15 @@ DB_HOST = os.environ.get("DB_HOST", "db")
 DB_NAME = os.environ.get("DB_NAME", "notesapp")
 DB_USER = os.environ.get("DB_USER", "notesapp")
 DB_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "notesapp_pg_pw_2024")
-JWT_SECRET = os.environ.get("JWT_SECRET", "s3cr3t")
+JWT_SECRET = os.environ["JWT_SECRET"]
 SECRET_KEY = os.environ.get("SECRET_KEY", "dev-session-key")
 
 app = Flask(__name__)
+ph = PasswordHasher()
+
+def is_argon2_hash(value: str) -> bool:
+    return value.startswith("$argon2") and isinstance(value, str) 
+
 app.secret_key = SECRET_KEY
 
 LOG_FILE = os.environ.get("NOTESAPP_LOG", "/var/log/notesapp/app.log")
@@ -73,33 +82,38 @@ def make_jwt(payload: dict) -> str:
     return f"{h}.{p}.{_b64url(sig)}"
 
 
-def verify_jwt(token: str):
-    """Decode a JWT. Accepts alg:none (no signature) and HS256 with a short key.
 
-    This is intentionally broken (flaw #4): an attacker can forge any identity
-    by setting "alg":"none", and the HS256 key is trivially guessable.
-    """
+def verify_jwt(token: str):
+    """Verify a JWT using HS256 only."""
     try:
         h_b64, p_b64, sig_b64 = token.split(".")
-    except ValueError:
-        return None
-    try:
+
         header = json.loads(_b64url_decode(h_b64))
         payload = json.loads(_b64url_decode(p_b64))
-    except Exception:
+
+        # Reject unsigned tokens and other algorithms.
+        if header.get("alg") != "HS256":
+            return None
+
+        # Calculate the expected signature.
+        signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+
+        expected = _b64url(
+            hmac.new(
+                JWT_SECRET.encode("utf-8"),
+                signing_input,
+                hashlib.sha256
+            ).digest()
+        )
+
+        # Reject tokens with invalid signatures.
+        if not hmac.compare_digest(expected, sig_b64):
+            return None
+        return payload
+
+    except (ValueError, TypeError, UnicodeError, KeyError):
         return None
 
-    alg = header.get("alg", "").lower()
-    if alg == "none":
-        # No signature verification at all.
-        return payload
-    if alg == "hs256":
-        signing_input = f"{h_b64}.{p_b64}".encode()
-        expected = _b64url(hmac.new(JWT_SECRET.encode(), signing_input, hashlib.sha256).digest())
-        if hmac.compare_digest(expected, sig_b64):
-            return payload
-        return None
-    return None
 
 
 def current_identity():
@@ -145,10 +159,12 @@ def login():
         username = request.form.get("username", "")
         password = request.form.get("password", "")
         # Flaw #8: SQL injection. Query built by string concatenation, no params.
+        
         query = (
-            "SELECT id, username, role FROM users "
-            "WHERE username = '" + username + "' AND password = '" + password + "'"
+            "SELECT id, username, role, password FROM users "
+            "WHERE username = '" + username + "'"
         )
+
         conn = get_db()
         cur = conn.cursor()
         try:
@@ -158,8 +174,34 @@ def login():
             # Keep the raw error visible - helps the SQLi session.
             error = f"Query error: {e}"
             row = None
-        conn.close()
+
+        authenticated = False
+
         if row:
+            stored = row["password"]
+
+            if is_argon2_hash(stored):
+                try:
+                    ph.verify(stored, password)
+                    authenticated = True
+                except (VerifyMismatchError, InvalidHash):
+                    authenticated = False
+            else:
+                if stored == password:
+                    authenticated = True
+
+                    new_hash = ph.hash(password)
+                    cur.execute(
+                        "UPDATE users SET password = %s WHERE id = %s",
+                        (new_hash, row["id"]),
+                    )
+                    conn.commit()
+                    log(f"upgraded {row['username']} to argon2")
+
+
+        conn.close()
+        
+        if authenticated:
             session["user_id"] = row["id"]
             session["username"] = row["username"]
             session["role"] = row["role"]
@@ -194,6 +236,7 @@ def dashboard():
         (session["user_id"],),
     )
     notes = cur.fetchall()
+    notes = decrypt_rows(notes)
     conn.close()
     return render_template("dashboard.html", notes=notes, token=session.get("token"))
 
@@ -218,6 +261,7 @@ def api_notes(note_id):
     conn.close()
     if not note:
         return jsonify({"error": "not found"}), 404
+    note["comment"] = decrypt_comment(note["comment"], note["id"])
     note["grade"] = float(note["grade"]) if note["grade"] is not None else None
     return jsonify(note)
 
@@ -238,6 +282,7 @@ def teacher():
         "JOIN classes c ON c.id = n.class_id ORDER BY c.name, u.username"
     )
     notes = cur.fetchall()
+    notes = decrypt_rows(notes)
     cur.execute("SELECT id, username FROM users WHERE role = 'student' ORDER BY username")
     students = cur.fetchall()
     conn.close()
@@ -249,27 +294,47 @@ def grades():
     # Flaw #11: no CSRF token checked on this state-changing POST.
     if not login_required("teacher"):
         return redirect(url_for("login"))
+
     note_id = request.form.get("note_id", "").strip()
     student_id = request.form.get("student_id")
     class_id = request.form.get("class_id")
     grade = request.form.get("grade")
     comment = request.form.get("comment", "")
+
     conn = get_db()
-    cur = conn.cursor()
-    if note_id:
-        cur.execute(
-            "UPDATE notes SET grade = %s, comment = %s WHERE id = %s",
-            (grade, comment, note_id),
-        )
-    else:
-        cur.execute(
-            "INSERT INTO notes (student_id, class_id, grade, comment) "
-            "VALUES (%s, %s, %s, %s)",
-            (student_id, class_id, grade, comment),
-        )
-    conn.close()
-    log(f"grade write by {session.get('username')} note_id={note_id or 'new'}")
+    conn.autocommit = False
+
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                if note_id:
+                    note_id = int(note_id)
+                    encrypted = encrypt_comment(comment, note_id)
+
+                    cur.execute(
+                        "UPDATE notes SET grade = %s, comment = %s WHERE id = %s",
+                        (grade, encrypted, note_id),
+                    )
+                else:
+                    cur.execute(
+                        "INSERT INTO notes (student_id, class_id, grade) "
+                        "VALUES (%s, %s, %s) RETURNING id",
+                        (student_id, class_id, grade),
+                    )
+
+                    note_id = cur.fetchone()["id"]
+                    encrypted = encrypt_comment(comment, note_id)
+
+                    cur.execute(
+                        "UPDATE notes SET comment = %s WHERE id = %s",
+                        (encrypted, note_id),
+                    )
+    finally:
+        conn.close()
+
+    log(f"grade write by {session.get('username')} note_id={note_id}")
     return redirect(url_for("teacher"))
+
 
 
 @app.route("/export.csv")
@@ -281,7 +346,7 @@ def export_csv():
     cur = conn.cursor()
     if class_id:
         cur.execute(
-            "SELECT u.username AS student, c.name AS class, n.grade, n.comment "
+            "SELECT n.id, u.username AS student, c.name AS class, n.grade, n.comment "
             "FROM notes n JOIN users u ON u.id = n.student_id "
             "JOIN classes c ON c.id = n.class_id WHERE n.class_id = %s "
             "ORDER BY u.username",
@@ -289,7 +354,7 @@ def export_csv():
         )
     else:
         cur.execute(
-            "SELECT u.username AS student, c.name AS class, n.grade, n.comment "
+            "SELECT n.id, u.username AS student, c.name AS class, n.grade, n.comment "
             "FROM notes n JOIN users u ON u.id = n.student_id "
             "JOIN classes c ON c.id = n.class_id ORDER BY c.name, u.username"
         )
@@ -299,11 +364,38 @@ def export_csv():
     writer = csv.writer(buf)
     writer.writerow(["student", "class", "grade", "comment"])
     for r in rows:
-        writer.writerow([r["student"], r["class"], r["grade"], r["comment"]])
+        comment = decrypt_comment(r["comment"], r["id"])
+        writer.writerow([r["student"], r["class"], r["grade"], comment])
+    
+    csv_text = buf.getvalue()
+    signed_csv = sign_export(csv_text)
+
     return Response(
-        buf.getvalue(), mimetype="text/csv",
+        signed_csv,
+        mimetype="text/csv",
         headers={"Content-Disposition": "attachment; filename=grades.csv"},
     )
+
+
+@app.route("/verify_csv", methods=["POST"])
+def verify_csv():
+    if not login_required("teacher"):
+        return jsonify({"error": "unauthorized"}), 401
+
+    uploaded_file = request.files.get("file")
+
+    if not uploaded_file:
+        return jsonify({"error": "No file uploaded"}), 400
+
+    try:
+        content = uploaded_file.read().decode("utf-8")
+    except UnicodeDecodeError:
+        return jsonify({"error": "Invalid file encoding"}), 400
+
+    if verify_export(content):
+        return jsonify({"valid": True, "message": "CSV integrity verified"})
+
+    return jsonify({"valid": False, "message": "CSV has been modified"})
 
 
 @app.route("/admin")
