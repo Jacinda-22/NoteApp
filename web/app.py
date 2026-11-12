@@ -37,7 +37,7 @@ app = Flask(__name__)
 ph = PasswordHasher()
 
 def is_argon2_hash(value: str) -> bool:
-    return value.startswith("$argon2") and isinstance(value, str) 
+    return isinstance(value, str) and value.startswith("$argon2") 
 
 app.secret_key = SECRET_KEY
 
@@ -248,8 +248,7 @@ def api_notes(note_id):
         return jsonify({"error": "unauthorized"}), 401
     conn = get_db()
     cur = conn.cursor()
-    # Flaw #7 (IDOR): the owner of the note is never checked. Any authenticated
-    # caller can read any note id. Flaw #4: `ident` may come from a forged token.
+
     cur.execute(
         "SELECT n.id, n.student_id, n.class_id, n.grade, n.comment, "
         "u.username AS student, c.name AS class_name "
@@ -261,8 +260,15 @@ def api_notes(note_id):
     conn.close()
     if not note:
         return jsonify({"error": "not found"}), 404
+    if (
+        note["student_id"] != ident["user_id"]
+        and ident.get("role") not in ("teacher", "admin")
+    ):
+        return jsonify({"error": "not found"}), 404
+
     note["comment"] = decrypt_comment(note["comment"], note["id"])
     note["grade"] = float(note["grade"]) if note["grade"] is not None else None
+
     return jsonify(note)
 
 
@@ -462,8 +468,8 @@ def admin_users():
         cur.execute(
             "INSERT INTO users (username, password, role, teacher_id) "
             "VALUES (%s, %s, %s, %s)",
-            (request.form.get("username"), request.form.get("password"),
-             request.form.get("role", "student"), None),
+            (request.form.get("username"), ph.hash(request.form.get("password")),
+            request.form.get("role", "student"), None),
         )
     elif action == "delete":
         cur.execute("DELETE FROM users WHERE id = %s", (request.form.get("user_id"),))
