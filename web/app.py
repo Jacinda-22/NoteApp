@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import hmac
+import secrets
 import time
 import base64
 import hashlib
@@ -40,6 +41,26 @@ def is_argon2_hash(value: str) -> bool:
     return isinstance(value, str) and value.startswith("$argon2") 
 
 app.secret_key = SECRET_KEY
+
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+
+def csrf_token():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_urlsafe(32)
+    return session["csrf"]
+
+
+app.jinja_env.globals["csrf_token"] = csrf_token
+
+
+@app.before_request
+def check_csrf():
+    if request.method == "POST" and request.endpoint != "login":
+        expected = session.get("csrf")
+        sent = request.form.get("csrf_token", "")
+        if not expected or not sent.isascii() or not hmac.compare_digest(sent, expected):
+            abort(400, "CSRF token missing or wrong")
 
 LOG_FILE = os.environ.get("NOTESAPP_LOG", "/var/log/notesapp/app.log")
 
